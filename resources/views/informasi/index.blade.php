@@ -481,7 +481,33 @@
     </style>
 
     @php
-        $resolveFacilityImage = function (string $baseName, string $fallbackPath, string $title, string $alt, string $sourceLabel) {
+        $dbMediaByCategory = collect();
+        try {
+            if (\Illuminate\Support\Facades\Schema::hasTable('landing_media')) {
+                $dbMediaByCategory = \App\Models\LandingMedia::whereIn('category', [
+                    'fasilitas_kelas',
+                    'fasilitas_toilet',
+                    'fasilitas_mushala',
+                    'fasilitas_gedung',
+                    'galeri',
+                    'guru_banner',
+                ])->orderByDesc('id')->get()->groupBy('category');
+            }
+        } catch (\Throwable $e) {
+            $dbMediaByCategory = collect();
+        }
+
+        $resolveFacilityImage = function (string $baseName, string $fallbackPath, string $title, string $alt, string $sourceLabel) use ($dbMediaByCategory) {
+            $dbItem = $dbMediaByCategory->get($baseName)?->first();
+            if ($dbItem) {
+                return [
+                    'title' => $title,
+                    'alt' => $alt,
+                    'url' => $dbItem->getPublicUrl(),
+                    'source' => $sourceLabel,
+                ];
+            }
+
             $possibleExts = ['jpg', 'jpeg', 'png', 'webp'];
 
             foreach ($possibleExts as $ext) {
@@ -523,6 +549,16 @@
             if ($resolved) {
                 $galleryItems[] = $resolved;
             }
+        }
+
+        $dbGalleryExtras = $dbMediaByCategory->get('galeri', collect());
+        foreach ($dbGalleryExtras as $dbGal) {
+            $galleryItems[] = [
+                'title' => pathinfo($dbGal->filename, PATHINFO_FILENAME),
+                'alt' => 'Foto galeri tambahan Paradise of Math',
+                'url' => $dbGal->getPublicUrl(),
+                'source' => 'Upload admin',
+            ];
         }
 
         $galleryExtraDir = public_path('uploads/landing/galeri');
@@ -879,20 +915,38 @@
                     <div
                         class="relative aspect-[4/5] rounded-3xl bg-gradient-to-b from-violet-800/90 to-violet-950/90 border-2 border-white/20 shadow-2xl p-2 flex flex-col items-center justify-center text-center overflow-hidden animate-float">
                         @php
-                            $heroDir = public_path('uploads/landing/hero');
-                            $heroFiles = glob($heroDir . '/*.{jpg,jpeg,png,webp,JPG,JPEG,PNG,WEBP}', GLOB_BRACE) ?: [];
-
-                            usort($heroFiles, function ($a, $b) {
-                                return filemtime($b) - filemtime($a);
-                            });
-
                             $heroImagesList = [];
-                            foreach ($heroFiles as $hf) {
-                                $bn = basename($hf);
-                                $heroImagesList[] = asset("uploads/landing/hero/{$bn}") . '?v=' . filemtime($hf);
+
+                            // 1. Ambil Foto Hero dari Database (LandingMedia)
+                            try {
+                                if (\Illuminate\Support\Facades\Schema::hasTable('landing_media')) {
+                                    $dbHeroImages = \App\Models\LandingMedia::where('category', 'hero')
+                                        ->orderByDesc('id')
+                                        ->get();
+                                    foreach ($dbHeroImages as $dbHero) {
+                                        $heroImagesList[] = $dbHero->getPublicUrl();
+                                    }
+                                }
+                            } catch (\Throwable $e) {
+                                // Fallback ke file lokal jika tabel belum dimigrasi
                             }
 
-                            // Fallback single file check if list empty
+                            // 2. Fallback ke folder public/uploads/landing/hero jika database kosong
+                            if (empty($heroImagesList)) {
+                                $heroDir = public_path('uploads/landing/hero');
+                                $heroFiles = glob($heroDir . '/*.{jpg,jpeg,png,webp,JPG,JPEG,PNG,WEBP}', GLOB_BRACE) ?: [];
+
+                                usort($heroFiles, function ($a, $b) {
+                                    return filemtime($b) - filemtime($a);
+                                });
+
+                                foreach ($heroFiles as $hf) {
+                                    $bn = basename($hf);
+                                    $heroImagesList[] = asset("uploads/landing/hero/{$bn}") . '?v=' . filemtime($hf);
+                                }
+                            }
+
+                            // 3. Fallback single file check if list empty
                             if (empty($heroImagesList)) {
                                 foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
                                     $fp = public_path("uploads/landing/hero_image.{$ext}");
@@ -1432,12 +1486,14 @@
                     <div
                         class="relative aspect-[16/10] sm:aspect-[16/9] rounded-2xl bg-violet-950 overflow-hidden flex flex-col items-center justify-center text-center p-1.5 sm:p-2">
                         @php
-                            $imgKelas = null;
-                            foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
-                                $fp = public_path("uploads/landing/fasilitas_kelas.{$ext}");
-                                if (file_exists($fp)) {
-                                    $imgKelas = asset("uploads/landing/fasilitas_kelas.{$ext}") . '?v=' . filemtime($fp);
-                                    break;
+                            $imgKelas = $dbMediaByCategory->get('fasilitas_kelas')?->first()?->getPublicUrl();
+                            if (!$imgKelas) {
+                                foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
+                                    $fp = public_path("uploads/landing/fasilitas_kelas.{$ext}");
+                                    if (file_exists($fp)) {
+                                        $imgKelas = asset("uploads/landing/fasilitas_kelas.{$ext}") . '?v=' . filemtime($fp);
+                                        break;
+                                    }
                                 }
                             }
                         @endphp
@@ -1494,12 +1550,14 @@
                     <div
                         class="relative aspect-[4/3] rounded-2xl bg-violet-950 overflow-hidden flex flex-col items-center justify-center text-center p-1.5 sm:p-2">
                         @php
-                            $imgToilet = null;
-                            foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
-                                $fp = public_path("uploads/landing/fasilitas_toilet.{$ext}");
-                                if (file_exists($fp)) {
-                                    $imgToilet = asset("uploads/landing/fasilitas_toilet.{$ext}") . '?v=' . filemtime($fp);
-                                    break;
+                            $imgToilet = $dbMediaByCategory->get('fasilitas_toilet')?->first()?->getPublicUrl();
+                            if (!$imgToilet) {
+                                foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
+                                    $fp = public_path("uploads/landing/fasilitas_toilet.{$ext}");
+                                    if (file_exists($fp)) {
+                                        $imgToilet = asset("uploads/landing/fasilitas_toilet.{$ext}") . '?v=' . filemtime($fp);
+                                        break;
+                                    }
                                 }
                             }
                         @endphp
@@ -1539,12 +1597,14 @@
                     <div
                         class="relative aspect-[4/3] rounded-2xl bg-violet-950 overflow-hidden flex flex-col items-center justify-center text-center p-1.5 sm:p-2">
                         @php
-                            $imgMushala = null;
-                            foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
-                                $fp = public_path("uploads/landing/fasilitas_mushala.{$ext}");
-                                if (file_exists($fp)) {
-                                    $imgMushala = asset("uploads/landing/fasilitas_mushala.{$ext}") . '?v=' . filemtime($fp);
-                                    break;
+                            $imgMushala = $dbMediaByCategory->get('fasilitas_mushala')?->first()?->getPublicUrl();
+                            if (!$imgMushala) {
+                                foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
+                                    $fp = public_path("uploads/landing/fasilitas_mushala.{$ext}");
+                                    if (file_exists($fp)) {
+                                        $imgMushala = asset("uploads/landing/fasilitas_mushala.{$ext}") . '?v=' . filemtime($fp);
+                                        break;
+                                    }
                                 }
                             }
                         @endphp
@@ -1580,12 +1640,14 @@
 
                 <!-- Card 4: Pigura Foto Gedung / Rumah Bimbel -->
                 @php
-                    $imgGedung = null;
-                    foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
-                        $fp = public_path("uploads/landing/fasilitas_gedung.{$ext}");
-                        if (file_exists($fp)) {
-                            $imgGedung = asset("uploads/landing/fasilitas_gedung.{$ext}") . '?v=' . filemtime($fp);
-                            break;
+                    $imgGedung = $dbMediaByCategory->get('fasilitas_gedung')?->first()?->getPublicUrl();
+                    if (!$imgGedung) {
+                        foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
+                            $fp = public_path("uploads/landing/fasilitas_gedung.{$ext}");
+                            if (file_exists($fp)) {
+                                $imgGedung = asset("uploads/landing/fasilitas_gedung.{$ext}") . '?v=' . filemtime($fp);
+                                break;
+                            }
                         }
                     }
                     if (!$imgGedung && file_exists(public_path('images/fasilitas-gedung.jpg'))) {
@@ -1639,19 +1701,25 @@
                 <div
                     class="relative w-full rounded-3xl overflow-hidden border border-slate-700/60 shadow-2xl group bg-slate-950">
                     @php
-                        $guruBannerFiles = glob(public_path('uploads/landing/guru_banner*.*')) ?: [];
-                        if (empty($guruBannerFiles)) {
-                            $guruBannerFiles = glob(public_path('uploads/guru/*.*')) ?: [];
-                        }
-                        if (empty($guruBannerFiles)) {
-                            $guruBannerFiles = glob(public_path('uploads/landing/galeri/*.*')) ?: [];
+                        $guruBannerImagesList = [];
+                        foreach ($dbMediaByCategory->get('guru_banner', collect()) as $dbBanner) {
+                            $guruBannerImagesList[] = $dbBanner->getPublicUrl();
                         }
 
-                        $guruBannerImagesList = [];
-                        foreach ($guruBannerFiles as $gbf) {
-                            $bn = basename($gbf);
-                            $dirName = str_contains($gbf, 'uploads/guru') ? 'guru' : (str_contains($gbf, 'uploads/landing/galeri') ? 'landing/galeri' : 'landing');
-                            $guruBannerImagesList[] = asset("uploads/{$dirName}/{$bn}") . '?v=' . filemtime($gbf);
+                        if (empty($guruBannerImagesList)) {
+                            $guruBannerFiles = glob(public_path('uploads/landing/guru_banner*.*')) ?: [];
+                            if (empty($guruBannerFiles)) {
+                                $guruBannerFiles = glob(public_path('uploads/guru/*.*')) ?: [];
+                            }
+                            if (empty($guruBannerFiles)) {
+                                $guruBannerFiles = glob(public_path('uploads/landing/galeri/*.*')) ?: [];
+                            }
+
+                            foreach ($guruBannerFiles as $gbf) {
+                                $bn = basename($gbf);
+                                $dirName = str_contains($gbf, 'uploads/guru') ? 'guru' : (str_contains($gbf, 'uploads/landing/galeri') ? 'landing/galeri' : 'landing');
+                                $guruBannerImagesList[] = asset("uploads/{$dirName}/{$bn}") . '?v=' . filemtime($gbf);
+                            }
                         }
                     @endphp
 

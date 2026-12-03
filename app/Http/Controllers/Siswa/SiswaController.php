@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Siswa;
 
 use App\Http\Controllers\Controller;
+use App\Models\LandingMedia;
 use App\Models\PaketBelajar;
 use App\Models\KategoriSoal;
 use App\Models\BankSoal;
@@ -919,12 +920,8 @@ class SiswaController extends Controller
             $file     = $request->file('bukti_transfer');
             $ext      = strtolower($file->guessExtension() ?: $file->getClientOriginalExtension() ?: 'jpg');
             $filename = 'bukti_' . $siswa->id . '_' . time() . '_' . bin2hex(random_bytes(4)) . '.' . $ext;
-
-            if (!file_exists(public_path('uploads/bukti_transfer'))) {
-                mkdir(public_path('uploads/bukti_transfer'), 0755, true);
-            }
-            $file->move(public_path('uploads/bukti_transfer'), $filename);
-            $buktiPath = 'uploads/bukti_transfer/' . $filename;
+            $media    = LandingMedia::storeUploadedFile($file, 'bukti_transfer', $filename);
+            $buktiPath = $media->getRelativePath();
         }
 
         $paketId = $siswa->paket_id ?: 1;
@@ -1456,11 +1453,8 @@ class SiswaController extends Controller
         $file = $request->file('bukti_transfer');
         $ext = strtolower($file->guessExtension() ?: $file->getClientOriginalExtension() ?: 'jpg');
         $fileName = 'invoice_' . $siswa->id . '_' . $year . '_' . sprintf('%02d', $month) . '_' . time() . '_' . bin2hex(random_bytes(4)) . '.' . $ext;
-        if (!file_exists(public_path('uploads/bukti_pembayaran'))) {
-            mkdir(public_path('uploads/bukti_pembayaran'), 0755, true);
-        }
-        $file->move(public_path('uploads/bukti_pembayaran'), $fileName);
-        $filePath = 'uploads/bukti_pembayaran/' . $fileName;
+        $media = LandingMedia::storeUploadedFile($file, 'bukti_pembayaran', $fileName);
+        $filePath = $media->getRelativePath();
 
         \App\Models\RiwayatPembayaran::create([
             'siswa_id'             => $siswa->id,

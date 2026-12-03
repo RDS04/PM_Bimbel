@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Guru;
 use App\Http\Controllers\Controller;
 use App\Models\BankSoal;
 use App\Models\KategoriSoal;
+use App\Models\LandingMedia;
 use App\Models\Mapel;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -200,25 +201,19 @@ class GuruController extends Controller
             'bio_singkat' => $request->bio_singkat,
         ]);
 
-        // Handle Profile Photo Upload
+        // Handle Profile Photo Upload (Simpan ke Database)
         if ($request->hasFile('foto')) {
             $file = $request->file('foto');
-            $fileName = 'guru_' . $user->id . '_' . time() . '.' . $file->getClientOriginalExtension();
+            $ext = strtolower($file->guessExtension() ?: $file->getClientOriginalExtension() ?: 'jpg');
+            $fileName = 'guru_' . $user->id . '_' . time() . '.' . $ext;
 
-            // Make sure directory exists
-            if (!file_exists(public_path('uploads/guru'))) {
-                mkdir(public_path('uploads/guru'), 0777, true);
+            LandingMedia::deleteByPath($guruProfile->foto);
+            if (!empty($guruProfile->foto) && !str_contains($guruProfile->foto, '/') && file_exists(public_path('uploads/guru/' . $guruProfile->foto))) {
+                @unlink(public_path('uploads/guru/' . $guruProfile->foto));
             }
 
-            // Move file to public/uploads/guru/ directory
-            $file->move(public_path('uploads/guru'), $fileName);
-
-            // Delete old photo if exists
-            if ($guruProfile->foto && file_exists(public_path($guruProfile->foto))) {
-                @unlink(public_path($guruProfile->foto));
-            }
-
-            $guruProfile->foto = 'uploads/guru/' . $fileName;
+            $media = LandingMedia::storeUploadedFile($file, 'guru_profil', $fileName);
+            $guruProfile->foto = $media->getRelativePath();
             $guruProfile->save();
         }
 
@@ -785,14 +780,8 @@ class GuruController extends Controller
         ]);
 
         if ($request->hasFile('gambar')) {
-            $destDir = public_path('uploads/soal_images');
-            if (!file_exists($destDir)) {
-                mkdir($destDir, 0777, true);
-            }
-            $file = $request->file('gambar');
-            $fileName = 'soal_' . time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-            $file->move($destDir, $fileName);
-            $validated['gambar'] = 'uploads/soal_images/' . $fileName;
+            $media = LandingMedia::storeUploadedFile($request->file('gambar'), 'bank_soal');
+            $validated['gambar'] = $media->getRelativePath();
         }
 
         $soal = BankSoal::create($validated);
@@ -830,22 +819,12 @@ class GuruController extends Controller
         ]);
 
         if ($request->input('remove_gambar') == '1') {
-            if ($soal->gambar && file_exists(public_path($soal->gambar))) {
-                @unlink(public_path($soal->gambar));
-            }
+            LandingMedia::deleteByPath($soal->gambar);
             $validated['gambar'] = null;
         } elseif ($request->hasFile('gambar')) {
-            if ($soal->gambar && file_exists(public_path($soal->gambar))) {
-                @unlink(public_path($soal->gambar));
-            }
-            $destDir = public_path('uploads/soal_images');
-            if (!file_exists($destDir)) {
-                mkdir($destDir, 0777, true);
-            }
-            $file = $request->file('gambar');
-            $fileName = 'soal_' . time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-            $file->move($destDir, $fileName);
-            $validated['gambar'] = 'uploads/soal_images/' . $fileName;
+            LandingMedia::deleteByPath($soal->gambar);
+            $media = LandingMedia::storeUploadedFile($request->file('gambar'), 'bank_soal');
+            $validated['gambar'] = $media->getRelativePath();
         }
 
         $soal->update($validated);
@@ -873,9 +852,7 @@ class GuruController extends Controller
         $kategori = $soal->kategori;
         $nomor = $soal->nomor;
 
-        if ($soal->gambar && file_exists(public_path($soal->gambar))) {
-            @unlink(public_path($soal->gambar));
-        }
+        LandingMedia::deleteByPath($soal->gambar);
 
         $soal->delete();
 
@@ -933,18 +910,13 @@ class GuruController extends Controller
             ])->with('success', 'File dokumen ' . strtoupper($extension) . ' ("' . $file->getClientOriginalName() . '") berhasil diunggah & tersimpan untuk kategori ini!');
         }
 
-        // Simpan file gambar pendukung yang diunggah secara batch (bila ada)
+        // Simpan file gambar pendukung yang diunggah secara batch ke database (bila ada)
         $uploadedImagesMap = [];
         if ($request->hasFile('soal_images')) {
-            $destImgDir = public_path('uploads/soal_images');
-            if (!file_exists($destImgDir)) {
-                mkdir($destImgDir, 0777, true);
-            }
             foreach ($request->file('soal_images') as $imgFile) {
                 $clientName = $imgFile->getClientOriginalName();
-                $savedName = 'import_' . time() . '_' . uniqid() . '_' . preg_replace('/[^A-Za-z0-9_\-\.]/', '_', $clientName);
-                $imgFile->move($destImgDir, $savedName);
-                $uploadedImagesMap[strtolower($clientName)] = 'uploads/soal_images/' . $savedName;
+                $media = LandingMedia::storeUploadedFile($imgFile, 'bank_soal');
+                $uploadedImagesMap[strtolower($clientName)] = $media->getRelativePath();
             }
         }
 
@@ -967,24 +939,20 @@ class GuruController extends Controller
                 $worksheet   = $spreadsheet->getActiveSheet();
                 $rows        = $worksheet->toArray();
 
-                // Ekstrak gambar yang di-paste/insert langsung ke dalam sel Excel
-                $destImgDir = public_path('uploads/soal_images');
-                if (!file_exists($destImgDir)) {
-                    mkdir($destImgDir, 0777, true);
-                }
-
                 foreach ($worksheet->getDrawingCollection() as $drawing) {
                     $coord = $drawing->getCoordinates();
                     if (preg_match('/(\d+)/', $coord, $m)) {
                         $rowNum = (int)$m[1];
-                        $savedName = null;
+                        $mediaPath = null;
 
                         if ($drawing instanceof \PhpOffice\PhpSpreadsheet\Worksheet\Drawing) {
                             $path = $drawing->getPath();
                             if (file_exists($path)) {
                                 $ext = pathinfo($path, PATHINFO_EXTENSION) ?: 'png';
                                 $savedName = 'embed_' . time() . '_' . uniqid() . '.' . $ext;
-                                copy($path, $destImgDir . '/' . $savedName);
+                                $mime = @mime_content_type($path) ?: "image/{$ext}";
+                                $media = LandingMedia::storeRawBinary(file_get_contents($path), 'bank_soal', $savedName, $mime);
+                                $mediaPath = $media->getRelativePath();
                             }
                         } elseif ($drawing instanceof \PhpOffice\PhpSpreadsheet\Worksheet\MemoryDrawing) {
                             ob_start();
@@ -992,15 +960,18 @@ class GuruController extends Controller
                             $imageString = ob_get_contents();
                             ob_end_clean();
                             $ext = 'png';
+                            $mime = 'image/png';
                             if ($drawing->getMimeType() == \PhpOffice\PhpSpreadsheet\Worksheet\MemoryDrawing::MIMETYPE_JPEG) {
                                 $ext = 'jpg';
+                                $mime = 'image/jpeg';
                             }
                             $savedName = 'embed_' . time() . '_' . uniqid() . '.' . $ext;
-                            file_put_contents($destImgDir . '/' . $savedName, $imageString);
+                            $media = LandingMedia::storeRawBinary($imageString, 'bank_soal', $savedName, $mime);
+                            $mediaPath = $media->getRelativePath();
                         }
 
-                        if ($savedName) {
-                            $embeddedDrawingsMap[$rowNum] = 'uploads/soal_images/' . $savedName;
+                        if ($mediaPath) {
+                            $embeddedDrawingsMap[$rowNum] = $mediaPath;
                         }
                     }
                 }

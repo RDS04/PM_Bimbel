@@ -13,6 +13,24 @@ use App\Http\Controllers\OnboardingController;
 Route::post('/onboarding/complete', [OnboardingController::class, 'complete'])->name('onboarding.complete');
 Route::post('/onboarding/reset', [OnboardingController::class, 'reset'])->name('onboarding.reset');
 
+// Public Landing Media Route (Serve images/files stored in database, supports /landing-media/123 or /landing-media/123.jpg)
+Route::get('/landing-media/{file}', function (string $file) {
+    $id = (int) pathinfo($file, PATHINFO_FILENAME);
+    if ($id <= 0) {
+        abort(404);
+    }
+
+    $media = \App\Models\LandingMedia::findOrFail($id);
+    $binary = base64_decode($media->data, true);
+    if ($binary === false) {
+        abort(404);
+    }
+
+    return response($binary, 200)
+        ->header('Content-Type', $media->mime_type)
+        ->header('Cache-Control', 'public, max-age=86400');
+})->where('file', '[0-9]+(\.[a-zA-Z0-9]+)?')->name('landing.media.show');
+
 
 
 

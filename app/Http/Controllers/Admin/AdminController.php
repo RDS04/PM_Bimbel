@@ -24,6 +24,7 @@ use App\Models\User;
 use App\Models\Chat;
 use App\Models\OtpVerification;
 use App\Models\HasilUjian;
+use App\Models\LandingMedia;
 
 class AdminController extends Controller
 {
@@ -1102,6 +1103,7 @@ class AdminController extends Controller
 
             // Hapus file bukti transfer jika ada
             if ($siswa->bukti_transfer) {
+                LandingMedia::deleteByPath($siswa->bukti_transfer);
                 $buktiPath = public_path('uploads/bukti_transfer/' . basename($siswa->bukti_transfer));
                 if (file_exists($buktiPath) && is_file($buktiPath)) {
                     @unlink($buktiPath);
@@ -1110,10 +1112,7 @@ class AdminController extends Controller
 
             // Hapus pas foto dari biodata jika ada
             if (isset($siswa->biodata['pas_foto']) && $siswa->biodata['pas_foto']) {
-                $fotoPath = public_path($siswa->biodata['pas_foto']);
-                if (file_exists($fotoPath) && is_file($fotoPath)) {
-                    @unlink($fotoPath);
-                }
+                LandingMedia::deleteByPath($siswa->biodata['pas_foto']);
             }
 
             // Hapus riwayat chat siswa jika ada
@@ -1309,10 +1308,7 @@ class AdminController extends Controller
 
             // Hapus file foto profil jika ada
             if ($guru->foto) {
-                $fotoPath = public_path($guru->foto);
-                if (file_exists($fotoPath) && is_file($fotoPath)) {
-                    @unlink($fotoPath);
-                }
+                LandingMedia::deleteByPath($guru->foto);
             }
 
             // Hapus pesan chat terkait tutor jika ada
@@ -2022,37 +2018,51 @@ class AdminController extends Controller
             return redirect()->route('login')->with('error', 'Akses ditolak. Halaman khusus Admin.');
         }
 
+        // Migrasi otomatis file hero lama dari disk ke database (jika ada)
         $heroDir = public_path('uploads/landing/hero');
-        if (!file_exists($heroDir)) {
-            mkdir($heroDir, 0777, true);
-        }
-
-        // Migrate legacy single hero_image if exists into the folder
         $possibleExts = ['jpg', 'jpeg', 'png', 'webp'];
         foreach ($possibleExts as $ext) {
             $legacyPath = public_path("uploads/landing/hero_image.{$ext}");
             if (file_exists($legacyPath)) {
-                $newName = 'hero_' . time() . '_' . rand(100, 999) . '.' . $ext;
-                @rename($legacyPath, $heroDir . '/' . $newName);
+                $mime = @mime_content_type($legacyPath) ?: "image/{$ext}";
+                LandingMedia::create([
+                    'category' => 'hero',
+                    'filename' => "hero_image.{$ext}",
+                    'mime_type' => $mime,
+                    'size_bytes' => filesize($legacyPath) ?: 0,
+                    'data' => base64_encode(file_get_contents($legacyPath)),
+                ]);
+                @unlink($legacyPath);
+            }
+        }
+        if (is_dir($heroDir)) {
+            $legacyFiles = glob($heroDir . '/*.{jpg,jpeg,png,webp,JPG,JPEG,PNG,WEBP}', GLOB_BRACE) ?: [];
+            foreach ($legacyFiles as $file) {
+                $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+                $mime = @mime_content_type($file) ?: "image/{$ext}";
+                LandingMedia::create([
+                    'category' => 'hero',
+                    'filename' => basename($file),
+                    'mime_type' => $mime,
+                    'size_bytes' => filesize($file) ?: 0,
+                    'data' => base64_encode(file_get_contents($file)),
+                ]);
+                @unlink($file);
             }
         }
 
-        // Scan hero images in heroDir
-        $files = glob($heroDir . '/*.{jpg,jpeg,png,webp,JPG,JPEG,PNG,WEBP}', GLOB_BRACE) ?: [];
-        
-        // Sort files newest first
-        usort($files, function($a, $b) {
-            return filemtime($b) - filemtime($a);
-        });
+        $heroRecords = LandingMedia::where('category', 'hero')
+            ->orderByDesc('id')
+            ->get();
 
         $heroImages = [];
-        foreach ($files as $file) {
-            $basename = basename($file);
+        foreach ($heroRecords as $record) {
             $heroImages[] = [
-                'filename' => $basename,
-                'url' => asset("uploads/landing/hero/{$basename}") . '?v=' . filemtime($file),
-                'mtime' => filemtime($file),
-                'size' => round(filesize($file) / 1024, 1) . ' KB'
+                'id' => $record->id,
+                'filename' => $record->filename,
+                'url' => $record->getPublicUrl(),
+                'mtime' => $record->updated_at ? $record->updated_at->timestamp : time(),
+                'size' => round(($record->size_bytes ?: 0) / 1024, 1) . ' KB',
             ];
         }
 
@@ -2060,7 +2070,7 @@ class AdminController extends Controller
     }
 
     /**
-     * Update / Tambah Foto Hero (Mendukung Multi-Upload).
+     * Update / Tambah Foto Hero (Mendukung Multi-Upload & Tersimpan di Database).
      */
     public function updateHeroFoto(Request $request)
     {
@@ -2078,11 +2088,6 @@ class AdminController extends Controller
             'hero_images.*.max' => 'Ukuran gambar maksimal adalah 5MB per file.',
         ]);
 
-        $heroDir = public_path('uploads/landing/hero');
-        if (!file_exists($heroDir)) {
-            mkdir($heroDir, 0777, true);
-        }
-
         $files = $request->file('hero_images');
         if (!is_array($files)) {
             $files = [$files];
@@ -2091,18 +2096,29 @@ class AdminController extends Controller
         $count = 0;
         foreach ($files as $file) {
             if ($file && $file->isValid()) {
-                $ext = strtolower($file->getClientOriginalExtension());
+                $ext = strtolower($file->guessExtension() ?: $file->getClientOriginalExtension() ?: 'jpg');
                 $fileName = 'hero_' . time() . '_' . rand(1000, 9999) . '.' . $ext;
-                $file->move($heroDir, $fileName);
-                $count++;
+                $mimeType = $file->getMimeType() ?: "image/{$ext}";
+                $rawContent = file_get_contents($file->getRealPath());
+
+                if ($rawContent !== false) {
+                    LandingMedia::create([
+                        'category' => 'hero',
+                        'filename' => $fileName,
+                        'mime_type' => $mimeType,
+                        'size_bytes' => strlen($rawContent),
+                        'data' => base64_encode($rawContent),
+                    ]);
+                    $count++;
+                }
             }
         }
 
-        return back()->with('success', "{$count} foto Hero baru berhasil ditambahkan! Foto akan berganti-ganti secara otomatis di Landing Page.");
+        return back()->with('success', "{$count} foto Hero baru berhasil disimpan ke database! Foto akan tampil dan berganti otomatis di Landing Page.");
     }
 
     /**
-     * Hapus Spesifik Foto Hero dari List.
+     * Hapus Spesifik Foto Hero dari Database.
      */
     public function deleteHeroFotoSingle(Request $request = null)
     {
@@ -2112,12 +2128,26 @@ class AdminController extends Controller
             return redirect()->route('login')->with('error', 'Akses ditolak. Halaman khusus Admin.');
         }
 
-        $filename = basename($request->input('filename'));
-        $filePath = public_path("uploads/landing/hero/{$filename}");
+        $id = $request->input('id');
+        if ($id) {
+            $deleted = LandingMedia::where('id', $id)->where('category', 'hero')->delete();
+            if ($deleted) {
+                return back()->with('success', 'Foto Hero berhasil dihapus dari database.');
+            }
+        }
 
-        if ($filename && file_exists($filePath)) {
-            @unlink($filePath);
-            return back()->with('success', 'Foto Hero berhasil dihapus dari daftar slider.');
+        $filename = basename((string) $request->input('filename'));
+        if ($filename) {
+            $deletedDb = LandingMedia::where('filename', $filename)->where('category', 'hero')->delete();
+            $filePath = public_path("uploads/landing/hero/{$filename}");
+            $deletedFile = false;
+            if (file_exists($filePath)) {
+                @unlink($filePath);
+                $deletedFile = true;
+            }
+            if ($deletedDb || $deletedFile) {
+                return back()->with('success', 'Foto Hero berhasil dihapus.');
+            }
         }
 
         return back()->with('error', 'Foto tidak ditemukan.');
@@ -2141,34 +2171,46 @@ class AdminController extends Controller
             'gedung' => null,
         ];
 
+        // Migrasi otomatis file fasilitas & galeri lama ke database jika ada
         foreach (['kelas', 'toilet', 'mushala', 'gedung'] as $key) {
+            $category = "fasilitas_{$key}";
             foreach ($possibleExts as $ext) {
                 $path = public_path("uploads/landing/fasilitas_{$key}.{$ext}");
                 if (file_exists($path)) {
-                    $galeri[$key] = asset("uploads/landing/fasilitas_{$key}.{$ext}") . '?v=' . filemtime($path);
+                    $mime = @mime_content_type($path) ?: "image/{$ext}";
+                    LandingMedia::where('category', $category)->delete();
+                    LandingMedia::storeRawBinary(file_get_contents($path), $category, "fasilitas_{$key}.{$ext}", $mime);
+                    @unlink($path);
                     break;
                 }
+            }
+
+            $dbMedia = LandingMedia::where('category', $category)->orderByDesc('id')->first();
+            if ($dbMedia) {
+                $galeri[$key] = $dbMedia->getPublicUrl();
             }
         }
 
         $galleryDir = public_path('uploads/landing/galeri');
-        if (!file_exists($galleryDir)) {
-            mkdir($galleryDir, 0777, true);
+        if (is_dir($galleryDir)) {
+            $extraFiles = glob($galleryDir . '/*.{jpg,jpeg,png,webp,JPG,JPEG,PNG,WEBP}', GLOB_BRACE) ?: [];
+            foreach ($extraFiles as $file) {
+                $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+                $mime = @mime_content_type($file) ?: "image/{$ext}";
+                LandingMedia::storeRawBinary(file_get_contents($file), 'galeri', basename($file), $mime);
+                @unlink($file);
+            }
         }
 
         $galleryExtras = [];
-        $extraFiles = glob($galleryDir . '/*.{jpg,jpeg,png,webp,JPG,JPEG,PNG,WEBP}', GLOB_BRACE) ?: [];
-        usort($extraFiles, function ($a, $b) {
-            return filemtime($b) <=> filemtime($a);
-        });
-
-        foreach ($extraFiles as $file) {
-            $basename = basename($file);
+        $dbExtras = LandingMedia::where('category', 'galeri')->orderByDesc('id')->get();
+        foreach ($dbExtras as $media) {
             $galleryExtras[] = [
-                'filename' => $basename,
-                'url' => asset("uploads/landing/galeri/{$basename}") . '?v=' . filemtime($file),
-                'mtime' => filemtime($file),
-                'size' => round(filesize($file) / 1024, 1) . ' KB',
+                'id' => $media->id,
+                'filename' => $media->filename,
+                'url' => $media->getPublicUrl(),
+                'mtime' => $media->updated_at ? $media->updated_at->timestamp : time(),
+                'size' => round(($media->size_bytes ?: 0) / 1024, 1) . ' KB',
             ];
         }
 
@@ -2176,7 +2218,7 @@ class AdminController extends Controller
     }
 
     /**
-     * Update Foto Fasilitas Landing Page.
+     * Update Foto Fasilitas Landing Page (Simpan ke Database).
      */
     public function updateGaleriFoto(Request $request)
     {
@@ -2195,39 +2237,34 @@ class AdminController extends Controller
         ]);
 
         $key = $request->key;
-        $uploadDir = public_path('uploads/landing');
-        if (!file_exists($uploadDir)) {
-            mkdir($uploadDir, 0777, true);
-        }
+        $category = "fasilitas_{$key}";
 
-        // Clean old file
-        $possibleExts = ['jpg', 'jpeg', 'png', 'webp'];
-        foreach ($possibleExts as $ext) {
+        // Hapus file lama di disk maupun database
+        foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
             $existing = public_path("uploads/landing/fasilitas_{$key}.{$ext}");
             if (file_exists($existing)) {
                 @unlink($existing);
             }
         }
+        LandingMedia::where('category', $category)->delete();
 
         $file = $request->file('image');
-        $ext = strtolower($file->getClientOriginalExtension());
-        $fileName = "fasilitas_{$key}.{$ext}";
-
-        $file->move($uploadDir, $fileName);
+        $ext = strtolower($file->guessExtension() ?: $file->getClientOriginalExtension() ?: 'jpg');
+        LandingMedia::storeUploadedFile($file, $category, "fasilitas_{$key}.{$ext}");
 
         $labelMap = [
-            'kelas' => 'Ruang Kelas', 
-            'toilet' => 'Toilet', 
-            'mushala' => 'Mushala', 
+            'kelas' => 'Ruang Kelas',
+            'toilet' => 'Toilet',
+            'mushala' => 'Mushala',
             'gedung' => 'Gedung / Rumah Bimbel'
         ];
         $label = $labelMap[$key] ?? $key;
 
-        return back()->with('success', 'Foto Fasilitas (' . $label . ') berhasil diperbarui! Gambar kini tampil di Halaman Depan.');
+        return back()->with('success', 'Foto Fasilitas (' . $label . ') berhasil disimpan ke database! Gambar kini tampil di Halaman Depan.');
     }
 
     /**
-     * Tambah foto galeri ekstra untuk tombol "Lihat Semua".
+     * Tambah foto galeri ekstra untuk tombol "Lihat Semua" (Simpan ke Database).
      */
     public function storeGaleriTambahan(Request $request)
     {
@@ -2245,11 +2282,6 @@ class AdminController extends Controller
             'gallery_images.*.max' => 'Ukuran gambar maksimal adalah 5MB per file.',
         ]);
 
-        $galleryDir = public_path('uploads/landing/galeri');
-        if (!file_exists($galleryDir)) {
-            mkdir($galleryDir, 0777, true);
-        }
-
         $files = $request->file('gallery_images');
         if (!is_array($files)) {
             $files = [$files];
@@ -2258,18 +2290,18 @@ class AdminController extends Controller
         $count = 0;
         foreach ($files as $file) {
             if ($file && $file->isValid()) {
-                $ext = strtolower($file->getClientOriginalExtension());
+                $ext = strtolower($file->guessExtension() ?: $file->getClientOriginalExtension() ?: 'jpg');
                 $fileName = 'galeri_' . time() . '_' . rand(1000, 9999) . '.' . $ext;
-                $file->move($galleryDir, $fileName);
+                LandingMedia::storeUploadedFile($file, 'galeri', $fileName);
                 $count++;
             }
         }
 
-        return back()->with('success', "{$count} foto galeri tambahan berhasil diupload dan siap muncul di tombol Lihat Semua.");
+        return back()->with('success', "{$count} foto galeri tambahan berhasil disimpan ke database!");
     }
 
     /**
-     * Hapus / Reset Foto Fasilitas Landing Page.
+     * Hapus / Reset Foto Fasilitas Landing Page dari Database.
      */
     public function deleteGaleriFoto(Request $request)
     {
@@ -2281,8 +2313,10 @@ class AdminController extends Controller
         $deleted = false;
 
         if (in_array($key, ['kelas', 'toilet', 'mushala', 'gedung'])) {
-            $possibleExts = ['jpg', 'jpeg', 'png', 'webp'];
-            foreach ($possibleExts as $ext) {
+            if (LandingMedia::where('category', "fasilitas_{$key}")->delete() > 0) {
+                $deleted = true;
+            }
+            foreach (['jpg', 'jpeg', 'png', 'webp'] as $ext) {
                 $existing = public_path("uploads/landing/fasilitas_{$key}.{$ext}");
                 if (file_exists($existing)) {
                     @unlink($existing);
@@ -2299,10 +2333,16 @@ class AdminController extends Controller
 
         if ($key === 'galeri_extra') {
             $filename = basename((string) $request->input('filename'));
+            $deletedDb = $filename ? LandingMedia::where('category', 'galeri')->where('filename', $filename)->delete() : 0;
             $filePath = public_path("uploads/landing/galeri/{$filename}");
+            $deletedFile = false;
 
             if ($filename && file_exists($filePath)) {
                 @unlink($filePath);
+                $deletedFile = true;
+            }
+
+            if ($deletedDb || $deletedFile) {
                 return back()->with('success', 'Foto galeri tambahan berhasil dihapus.');
             }
 
@@ -2454,14 +2494,8 @@ class AdminController extends Controller
         ]);
 
         if ($request->hasFile('gambar')) {
-            $destDir = public_path('uploads/soal_images');
-            if (!file_exists($destDir)) {
-                mkdir($destDir, 0777, true);
-            }
-            $file = $request->file('gambar');
-            $fileName = 'soal_' . time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-            $file->move($destDir, $fileName);
-            $validated['gambar'] = 'uploads/soal_images/' . $fileName;
+            $media = LandingMedia::storeUploadedFile($request->file('gambar'), 'bank_soal');
+            $validated['gambar'] = $media->getRelativePath();
         }
 
         $soal = BankSoal::create($validated);
@@ -2499,22 +2533,12 @@ class AdminController extends Controller
         ]);
 
         if ($request->input('remove_gambar') == '1') {
-            if ($soal->gambar && file_exists(public_path($soal->gambar))) {
-                @unlink(public_path($soal->gambar));
-            }
+            LandingMedia::deleteByPath($soal->gambar);
             $validated['gambar'] = null;
         } elseif ($request->hasFile('gambar')) {
-            if ($soal->gambar && file_exists(public_path($soal->gambar))) {
-                @unlink(public_path($soal->gambar));
-            }
-            $destDir = public_path('uploads/soal_images');
-            if (!file_exists($destDir)) {
-                mkdir($destDir, 0777, true);
-            }
-            $file = $request->file('gambar');
-            $fileName = 'soal_' . time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
-            $file->move($destDir, $fileName);
-            $validated['gambar'] = 'uploads/soal_images/' . $fileName;
+            LandingMedia::deleteByPath($soal->gambar);
+            $media = LandingMedia::storeUploadedFile($request->file('gambar'), 'bank_soal');
+            $validated['gambar'] = $media->getRelativePath();
         }
 
         $soal->update($validated);
@@ -2542,9 +2566,7 @@ class AdminController extends Controller
         $kategori = $soal->kategori;
         $nomor = $soal->nomor;
 
-        if ($soal->gambar && file_exists(public_path($soal->gambar))) {
-            @unlink(public_path($soal->gambar));
-        }
+        LandingMedia::deleteByPath($soal->gambar);
 
         $soal->delete();
 
@@ -2657,18 +2679,13 @@ class AdminController extends Controller
             ])->with('success', 'File dokumen ' . strtoupper($extension) . ' ("' . $file->getClientOriginalName() . '") berhasil diunggah & tersimpan untuk kategori ini!');
         }
 
-        // Simpan file gambar pendukung yang diunggah secara batch (bila ada)
+        // Simpan file gambar pendukung yang diunggah secara batch ke database (bila ada)
         $uploadedImagesMap = [];
         if ($request->hasFile('soal_images')) {
-            $destImgDir = public_path('uploads/soal_images');
-            if (!file_exists($destImgDir)) {
-                mkdir($destImgDir, 0777, true);
-            }
             foreach ($request->file('soal_images') as $imgFile) {
                 $clientName = $imgFile->getClientOriginalName();
-                $savedName = 'import_' . time() . '_' . uniqid() . '_' . preg_replace('/[^A-Za-z0-9_\-\.]/', '_', $clientName);
-                $imgFile->move($destImgDir, $savedName);
-                $uploadedImagesMap[strtolower($clientName)] = 'uploads/soal_images/' . $savedName;
+                $media = LandingMedia::storeUploadedFile($imgFile, 'bank_soal');
+                $uploadedImagesMap[strtolower($clientName)] = $media->getRelativePath();
             }
         }
 
@@ -2691,24 +2708,20 @@ class AdminController extends Controller
                 $worksheet   = $spreadsheet->getActiveSheet();
                 $rows        = $worksheet->toArray();
 
-                // Ekstrak gambar yang di-paste/insert langsung ke dalam sel Excel
-                $destImgDir = public_path('uploads/soal_images');
-                if (!file_exists($destImgDir)) {
-                    mkdir($destImgDir, 0777, true);
-                }
-
                 foreach ($worksheet->getDrawingCollection() as $drawing) {
                     $coord = $drawing->getCoordinates();
                     if (preg_match('/(\d+)/', $coord, $m)) {
                         $rowNum = (int)$m[1];
-                        $savedName = null;
+                        $mediaPath = null;
 
                         if ($drawing instanceof \PhpOffice\PhpSpreadsheet\Worksheet\Drawing) {
                             $path = $drawing->getPath();
                             if (file_exists($path)) {
                                 $ext = pathinfo($path, PATHINFO_EXTENSION) ?: 'png';
                                 $savedName = 'embed_' . time() . '_' . uniqid() . '.' . $ext;
-                                copy($path, $destImgDir . '/' . $savedName);
+                                $mime = @mime_content_type($path) ?: "image/{$ext}";
+                                $media = LandingMedia::storeRawBinary(file_get_contents($path), 'bank_soal', $savedName, $mime);
+                                $mediaPath = $media->getRelativePath();
                             }
                         } elseif ($drawing instanceof \PhpOffice\PhpSpreadsheet\Worksheet\MemoryDrawing) {
                             ob_start();
@@ -2716,15 +2729,18 @@ class AdminController extends Controller
                             $imageString = ob_get_contents();
                             ob_end_clean();
                             $ext = 'png';
+                            $mime = 'image/png';
                             if ($drawing->getMimeType() == \PhpOffice\PhpSpreadsheet\Worksheet\MemoryDrawing::MIMETYPE_JPEG) {
                                 $ext = 'jpg';
+                                $mime = 'image/jpeg';
                             }
                             $savedName = 'embed_' . time() . '_' . uniqid() . '.' . $ext;
-                            file_put_contents($destImgDir . '/' . $savedName, $imageString);
+                            $media = LandingMedia::storeRawBinary($imageString, 'bank_soal', $savedName, $mime);
+                            $mediaPath = $media->getRelativePath();
                         }
 
-                        if ($savedName) {
-                            $embeddedDrawingsMap[$rowNum] = 'uploads/soal_images/' . $savedName;
+                        if ($mediaPath) {
+                            $embeddedDrawingsMap[$rowNum] = $mediaPath;
                         }
                     }
                 }
@@ -2993,13 +3009,22 @@ class AdminController extends Controller
 
         $gurus = Guru::with('user')->get();
 
-        // Banner photos
-        $bannerFiles = [];
+        // Migrasi otomatis banner lama dari disk ke database jika ada
         $rawBanner = glob(public_path('uploads/landing/guru_banner*.*')) ?: [];
         foreach ($rawBanner as $file) {
+            $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+            $mime = @mime_content_type($file) ?: "image/{$ext}";
+            LandingMedia::storeRawBinary(file_get_contents($file), 'guru_banner', basename($file), $mime);
+            @unlink($file);
+        }
+
+        $bannerFiles = [];
+        $dbBanners = LandingMedia::where('category', 'guru_banner')->orderByDesc('id')->get();
+        foreach ($dbBanners as $banner) {
             $bannerFiles[] = [
-                'filename' => basename($file),
-                'url'      => asset('uploads/landing/' . basename($file)) . '?v=' . filemtime($file),
+                'id'       => $banner->id,
+                'filename' => $banner->filename,
+                'url'      => $banner->getPublicUrl(),
             ];
         }
 
@@ -3007,7 +3032,7 @@ class AdminController extends Controller
     }
 
     /**
-     * Upload Foto Banner Guru & Sertifikat Landing Page (Admin).
+     * Upload Foto Banner Guru & Sertifikat Landing Page (Simpan ke Database).
      */
     public function storeBannerGuruFoto(Request $request)
     {
@@ -3025,21 +3050,15 @@ class AdminController extends Controller
         ]);
 
         $file = $request->file('foto_banner');
-        $extension = $file->getClientOriginalExtension();
-        $filename = 'guru_banner_' . time() . '.' . $extension;
+        $ext = strtolower($file->guessExtension() ?: $file->getClientOriginalExtension() ?: 'jpg');
+        $filename = 'guru_banner_' . time() . '.' . $ext;
+        LandingMedia::storeUploadedFile($file, 'guru_banner', $filename);
 
-        $destinationPath = public_path('uploads/landing');
-        if (!file_exists($destinationPath)) {
-            mkdir($destinationPath, 0777, true);
-        }
-
-        $file->move($destinationPath, $filename);
-
-        return redirect()->back()->with('success', 'Foto Banner Tim Pengajar & Sertifikat berhasil diunggah!');
+        return redirect()->back()->with('success', 'Foto Banner Tim Pengajar & Sertifikat berhasil disimpan ke database!');
     }
 
     /**
-     * Hapus Foto Banner Guru Landing Page (Admin).
+     * Hapus Foto Banner Guru Landing Page dari Database (Admin).
      */
     public function deleteBannerGuruFoto(Request $request = null)
     {
@@ -3049,11 +3068,17 @@ class AdminController extends Controller
             return redirect()->route('login')->with('error', 'Akses ditolak.');
         }
 
-        $filename = basename($request->input('filename'));
+        $filename = basename((string) $request->input('filename'));
+        $deletedDb = $filename ? LandingMedia::where('category', 'guru_banner')->where('filename', $filename)->delete() : 0;
         $filePath = public_path('uploads/landing/' . $filename);
+        $deletedFile = false;
 
-        if ($filename && file_exists($filePath)) {
+        if ($filename && file_exists($filePath) && is_file($filePath)) {
             @unlink($filePath);
+            $deletedFile = true;
+        }
+
+        if ($deletedDb || $deletedFile) {
             return redirect()->back()->with('success', 'Foto banner berhasil dihapus!');
         }
 
@@ -3061,7 +3086,7 @@ class AdminController extends Controller
     }
 
     /**
-     * Upload Foto Profil Guru Spesifik (Admin).
+     * Upload Foto Profil Guru Spesifik (Simpan ke Database).
      */
     public function storeProfilGuruFoto(Request $request, $id)
     {
@@ -3081,28 +3106,20 @@ class AdminController extends Controller
         ]);
 
         // Hapus foto lama jika ada
-        if (!empty($guru->foto)) {
-            $oldPath = public_path('uploads/guru/' . $guru->foto);
-            if (file_exists($oldPath)) {
-                @unlink($oldPath);
-            }
+        LandingMedia::deleteByPath($guru->foto);
+        if (!empty($guru->foto) && !str_contains($guru->foto, '/') && file_exists(public_path('uploads/guru/' . $guru->foto))) {
+            @unlink(public_path('uploads/guru/' . $guru->foto));
         }
 
         $file = $request->file('foto_guru');
-        $extension = $file->getClientOriginalExtension();
-        $filename = 'guru_' . $guru->id . '_' . time() . '.' . $extension;
+        $ext = strtolower($file->guessExtension() ?: $file->getClientOriginalExtension() ?: 'jpg');
+        $filename = 'guru_' . $guru->id . '_' . time() . '.' . $ext;
+        $media = LandingMedia::storeUploadedFile($file, 'guru_profil', $filename);
 
-        $destinationPath = public_path('uploads/guru');
-        if (!file_exists($destinationPath)) {
-            mkdir($destinationPath, 0777, true);
-        }
-
-        $file->move($destinationPath, $filename);
-
-        $guru->foto = $filename;
+        $guru->foto = $media->getRelativePath();
         $guru->save();
 
-        return redirect()->back()->with('success', 'Foto profil untuk ' . ($guru->user ? $guru->user->name : 'Guru') . ' berhasil diperbarui!');
+        return redirect()->back()->with('success', 'Foto profil untuk ' . ($guru->user ? $guru->user->name : 'Guru') . ' berhasil disimpan ke database!');
     }
 
     /**
